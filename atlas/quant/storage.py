@@ -30,6 +30,7 @@ def _leg_key(strike: float, option_type: str, expiry: date) -> str:
     strike_int = int(round(strike))
     return f"{strike_int}_{option_type}_{expiry.isoformat()}"
 
+
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 
@@ -652,9 +653,7 @@ class StorageManager:
 
         return result
 
-    def read_option_chain(
-        self, underlying: str, trade_date: date, expiry: date
-    ) -> dict[str, dict]:
+    def read_option_chain(self, underlying: str, trade_date: date, expiry: date) -> dict[str, dict]:
         """Read option chain from partitioned parquet storage.
 
         Args:
