@@ -88,6 +88,13 @@ class TestBacktestCostModelDeterminism:
         c2 = calculate_trade_costs("BUY", 1, 100.0, 65)
         assert c1 == c2
 
+    def test_calculate_trade_costs_normalizes_negative_premium(self):
+        negative = calculate_trade_costs("BUY", 1, -150.15, 65)
+        positive = calculate_trade_costs("BUY", 1, 150.15, 65)
+        assert negative == positive
+        assert negative["notional"] > 0
+        assert negative["total"] > 0
+
     def test_calculate_trade_costs_keys_and_values(self):
         c = calculate_trade_costs("BUY", 1, 100.0, 65)
         expected_keys = {

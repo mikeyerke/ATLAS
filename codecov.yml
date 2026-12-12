@@ -1,0 +1,16 @@
+# Codecov configuration for ATLAS
+# Target coverage gate: 50% (measured 51.62% on Mark-2 f6632dc, minus 2% safety margin)
+# Threshold: 1% tolerance for project status checks
+
+coverage:
+  status:
+    project:
+      default:
+        target: 50%
+        threshold: 1%
+        flags:
+          - unittests
+        informational: false
+
+# Patch status uses sensible defaults (no explicit config needed)
+# PRs with coverage drops will be flagged by project status above.

@@ -5,6 +5,9 @@ Verifies that every feature value at bar index ``i`` depends only on bars
 insufficient data gracefully, and that empty bars are rejected.
 """
 
+import ast
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -144,3 +147,27 @@ def test_assert_no_lookahead_across_multiple_indices():
     for i in (0, 1, 5, 14, 20, 30, 44, 58):
         # i < len(bars) - 1 forces the real slice-vs-full comparison.
         _assert_no_lookahead(bars, i, "compute_all_features")
+
+
+def test_lookahead_guard_declares_zip_strict_mode():
+    """The lookahead guard must make its zip truncation policy explicit."""
+    source_path = Path(__file__).parents[1] / "atlas" / "quant" / "features.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    guard = next(
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_assert_no_lookahead"
+    )
+    zip_calls = [
+        node
+        for node in ast.walk(guard)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "zip"
+    ]
+
+    assert zip_calls, "_assert_no_lookahead must contain a zip call"
+    for call in zip_calls:
+        strict_keywords = [keyword for keyword in call.keywords if keyword.arg == "strict"]
+        assert len(strict_keywords) == 1, "zip() must declare strict=False"
+        assert isinstance(strict_keywords[0].value, ast.Constant)
+        assert strict_keywords[0].value.value is False
