@@ -189,7 +189,10 @@ def calculate_trade_costs(
     config: CostConfig = DEFAULT_COST_CONFIG,
 ) -> dict[str, float]:
     """Calculate all costs for a trade (per lot, then multiply by quantity)."""
-    notional = premium * lot_size * quantity
+    # Premiums are positive magnitudes for statutory-charge calculations.
+    # Signed net-debit values are used only by P&L/cash-flow logic.
+    premium_magnitude = abs(premium)
+    notional = premium_magnitude * lot_size * quantity
 
     brokerage = config.brokerage_per_lot * quantity
     stt = notional * config.stt_rate if side == "SELL" else 0.0
@@ -1004,27 +1007,23 @@ class BacktestEngine:
                 exit_slippage += slippage
         else:
             # Stop exit with intrabar slippage: stop_fill_price is the position-level
-            # premium (already scaled by lots) at which the stop filled.
-            # Convert to notional by multiplying with lot_size.
+            # signed premium at which the stop filled. Its sign is used only for
+            # cash-flow P&L below.
             lot_size = self.era_rule.lot_size  # type: ignore[union-attr]
             exit_value = stop_fill_price * lot_size
-            # For stop exits with intrabar slippage, exit costs/slippage are
-            # already embedded in the stop_fill_price (worse than stop price).
-            # We still charge normal statutory costs on the fill price.
+            # Cost statutory charges per leg using the real positive leg prices.
+            # Slippage is already embedded in stop_fill_price and is not
+            # double-counted separately.
             for leg in pos.legs:
                 if not leg.get("filled", True):
                     continue
+                key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
+                price = abs(float(exit_prices.get(key, 0.0)))
                 exit_action = "SELL" if leg["action"] == "BUY" else "BUY"
-                # Use stop_fill_price / total_lots as approximate per-leg price for cost calc
-                total_qty = sum(leg_["quantity"] for leg_ in pos.legs if leg_.get("filled", True))
-                if total_qty > 0:
-                    approx_price = stop_fill_price / total_qty
-                else:
-                    approx_price = 0.0
                 costs = calculate_trade_costs(
                     side=exit_action,
                     quantity=leg["quantity"],
-                    premium=approx_price,
+                    premium=price,
                     lot_size=lot_size,
                     config=self.cost_config,
                 )
