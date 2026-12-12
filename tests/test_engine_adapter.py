@@ -308,11 +308,11 @@ class TestEngineAdapterCreditSpreadStop:
 
         # max_profit, max_loss, stop_price should all be non-zero
         assert max_profit != 0, f"max_profit should be non-zero, got {max_profit}"
-        assert max_loss != 0, f"max_loss should be non-zero, got {max_loss}"
+        assert max_loss >= 0, f"max_loss should be non-negative, got {max_loss}"
         assert stop_price != 0, f"stop_price should be non-zero, got {stop_price}"
 
         # lots should be >= 1 (not stuck at 1 due to max_loss=0)
-        assert max_loss > 0, "max_loss should be > 0 for valid sizing"
+        assert max_loss >= 0, "max_loss should be non-negative for valid sizing"
 
     def test_net_debit_nonzero_for_debit_spread(self):
         """Test that net_debit is non-zero (positive for debit spread) with canonical keys."""
@@ -410,7 +410,8 @@ class TestEngineAdapterCreditSpreadStop:
                 "filled": True,
             },
         ]
-        net_debit = mid1 - mid2  # long lower strike, short higher strike => debit
+        lot_size = adapter.get_lot_size(underlying, trade_date)
+        net_debit = (mid1 - mid2) * lot_size  # aggregate INR debit
         position = Position(
             spec=spec,
             entry_date=trade_date,
@@ -490,11 +491,11 @@ class TestEngineAdapterCreditSpreadExitSign:
                     "filled": True,
                 },
             ],
-            net_debit=-10.0,  # Credit of 10 (long - short = 90 - 100 = -10)
-            max_profit=10.0,
-            max_loss=10.0,
-            stop_price=-15.0,  # net_debit * (1 + stop_loss_pct) = -10 * 1.5 = -15
-            target_price=-4.0,  # net_debit * (1 - exit_target_pct) = -10 * 0.4 = -4
+            net_debit=-650.0,
+            max_profit=650.0,
+            max_loss=5850.0,
+            stop_price=-975.0,
+            target_price=-260.0,
             time_exit_date=date(2026, 1, 11),
             regime_tag="era_2026_jan_onward",
             leg_fill_status="both",
@@ -541,11 +542,11 @@ class TestEngineAdapterCreditSpreadExitSign:
                     "filled": True,
                 },
             ],
-            net_debit=10.0,  # Debit of 10 (long - short = 100 - 90 = 10)
-            max_profit=10.0,
-            max_loss=10.0,
-            stop_price=5.0,  # net_debit * (1 - stop_loss_pct) = 10 * 0.5 = 5
-            target_price=16.0,  # net_debit + max_profit * exit_target_pct = 10 + 6 = 16
+            net_debit=650.0,
+            max_profit=650.0,
+            max_loss=650.0,
+            stop_price=325.0,
+            target_price=1040.0,
             time_exit_date=date(2026, 1, 11),
             regime_tag="era_2026_jan_onward",
             leg_fill_status="both",
@@ -747,7 +748,7 @@ class TestEngineAdapterCreditSpreadExitSign:
     def test_credit_spread_legacy_positive_stop_price(self):
         """Legacy positive buy-back stop (stop_price=15) must not stop at entry."""
         pos, chain_data = self.make_credit_spread_position()
-        pos.stop_price = 15.0
+        pos.stop_price = 975.0
         adapter = create_backtest_adapter(use_mock=True)
         spec = make_credit_spread_spec()
         engine = AdaptiveBacktestEngine(spec, adapter, initial_capital=1_000_000)

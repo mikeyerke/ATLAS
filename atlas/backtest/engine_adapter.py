@@ -156,10 +156,9 @@ class AdaptiveBacktestEngine:
         if not current_prices:
             return None
 
-        # Calculate current P&L using same sign convention as _close_position and net_debit:
-        # net_debit = sum(BUY: +price*qty) - sum(SELL: +price*qty)  (long - short)
-        # _close_position: exit_value = sum(BUY: +value) - sum(SELL: +value)  (long - short)
-        # So current_value should use net_debit convention: long - short
+        # Calculate current market value in the same INR unit as Position's
+        # aggregate values and use the same signed convention as
+        # ``net_debit``: long value minus short value.
         current_value = 0.0
         for leg in pos.legs:
             leg_expiry = leg["expiry"]
@@ -167,7 +166,7 @@ class AdaptiveBacktestEngine:
                 leg_expiry = date.fromisoformat(leg_expiry)
             key = leg_key(leg["strike"], leg["option_type"], leg_expiry)
             price = current_prices.get(key, 0)
-            leg_value = price * leg["quantity"]
+            leg_value = price * leg["quantity"] * pos.lot_size
             if leg["action"] == "BUY":
                 current_value += leg_value  # Long leg: positive (asset value)
             else:
@@ -280,6 +279,7 @@ class AdaptiveBacktestEngine:
             target_price=target_price * lots,
             time_exit_date=time_exit_date,
             regime_tag=self._get_regime_tag(trade_date, underlying_bars),
+            lot_size=self.era_rule.lot_size if self.era_rule else 65,
         )
 
         # Deduct costs from capital
@@ -404,26 +404,27 @@ class AdaptiveBacktestEngine:
         trade_date: date,
     ) -> tuple[float, float, float, float, float, date]:
         """Calculate net debit/credit, max profit/loss, stop, target, time exit."""
+        lot_size = self.data_adapter.get_lot_size("NIFTY", trade_date)
         net_debit = 0.0
         for leg in legs:
             price = entry_prices.get(leg_key(leg.strike, leg.option_type.value, leg.expiry), 0)
             if leg.action == "BUY":
-                net_debit += price * leg.quantity
+                net_debit += price * leg.quantity * lot_size
             else:
-                net_debit -= price * leg.quantity
+                net_debit -= price * leg.quantity * lot_size
 
         is_debit = net_debit > 0
-        lot_size = self.data_adapter.get_lot_size("NIFTY", trade_date)
 
         if is_debit:
             # Debit spread: max profit = width - debit
             strikes = sorted({leg.strike for leg in legs})
             if len(strikes) >= 2:
                 width = strikes[-1] - strikes[0]
-                max_profit = width * lot_size - net_debit
+                spread_quantity = min(leg.quantity for leg in legs)
+                max_profit = width * lot_size * spread_quantity - net_debit
                 max_loss = net_debit
             else:
-                max_profit = 0
+                max_profit = abs(net_debit)
                 max_loss = net_debit
         else:
             # Credit spread: max profit = credit, max loss = width - credit
@@ -431,7 +432,8 @@ class AdaptiveBacktestEngine:
             if len(strikes) >= 2:
                 width = strikes[-1] - strikes[0]
                 max_profit = abs(net_debit)
-                max_loss = width * lot_size - abs(net_debit)
+                spread_quantity = min(leg.quantity for leg in legs)
+                max_loss = max(0.0, width * lot_size * spread_quantity - abs(net_debit))
             else:
                 max_profit = abs(net_debit)
                 max_loss = 0
@@ -459,7 +461,7 @@ class AdaptiveBacktestEngine:
     def _calculate_entry_costs(self, pos: Position) -> float:
         """Calculate entry costs (brokerage, STT, etc.) for all legs."""
         total = 0.0
-        lot_size = self.era_rule.lot_size if self.era_rule else 65
+        lot_size = pos.lot_size
 
         for leg in pos.legs:
             costs = calculate_trade_costs(
@@ -492,7 +494,7 @@ class AdaptiveBacktestEngine:
         exit_costs = 0.0
         exit_slippage = 0.0
 
-        lot_size = self.era_rule.lot_size if self.era_rule else 65
+        lot_size = pos.lot_size
 
         for leg in pos.legs:
             # Chain data keys are canonical format with expiry
@@ -528,7 +530,7 @@ class AdaptiveBacktestEngine:
             exit_costs += costs["total"]
             exit_slippage += slippage
 
-        entry_value = pos.net_debit * lot_size
+        entry_value = pos.net_debit
         gross_pnl = exit_value - entry_value
         net_pnl = gross_pnl - exit_costs - exit_slippage
 

@@ -440,11 +440,11 @@ class TestCanonicalKeyIntegration:
                     "filled": True,
                 },
             ],
-            net_debit=50.0,
-            max_profit=5000.0,
-            max_loss=50.0,
-            stop_price=25.0,
-            target_price=3050.0,
+            net_debit=3250.0,
+            max_profit=3250.0,
+            max_loss=3250.0,
+            stop_price=1625.0,
+            target_price=5200.0,
             time_exit_date=date(2026, 1, 11),
             regime_tag="era_2026_jan_onward",
             leg_fill_status="both",
@@ -583,14 +583,12 @@ class TestBacktestCreditSpreadExitSign:
                     "filled": True,
                 },
             ],
-            net_debit=-10.0,  # Credit of 10 (short 100 - long 90 = +10 credit -> net_debit = -10)
-            max_profit=10.0,
-            max_loss=10.0,  # Simplified
+            net_debit=-650.0,
+            max_profit=650.0,
+            max_loss=5850.0,
             # In net_debit convention (long - short):
-            # stop_price = net_debit * (1 + stop_loss_pct) = -10 * 1.5 = -15
-            # target_price = net_debit * (1 - exit_target_pct) = -10 * 0.4 = -4
-            stop_price=-15.0,
-            target_price=-4.0,
+            stop_price=-975.0,
+            target_price=-260.0,
             time_exit_date=date(2026, 1, 11),
             regime_tag="era_2026_jan_onward",
             leg_fill_status="both",
@@ -667,11 +665,11 @@ class TestBacktestCreditSpreadExitSign:
                     "filled": True,
                 },
             ],
-            net_debit=10.0,  # Debit of 10
-            max_profit=10.0,
-            max_loss=10.0,
-            stop_price=5.0,  # 10 * (1 - 0.5) = 5
-            target_price=16.0,  # 10 + 0.6 * 10 = 16
+            net_debit=650.0,
+            max_profit=650.0,
+            max_loss=650.0,
+            stop_price=325.0,
+            target_price=1040.0,
             time_exit_date=date(2026, 1, 11),
             regime_tag="era_2026_jan_onward",
             leg_fill_status="both",
@@ -901,7 +899,7 @@ class TestBacktestCreditSpreadExitSign:
         once the spread widens past the buy-back level (V <= -15).
         """
         pos, chain_data = self.make_credit_spread_position()
-        pos.stop_price = 15.0
+        pos.stop_price = 975.0
         engine = make_engine(pos.spec, seed=42)
         engine.era_rule = get_era_rule(pos.entry_date)
         engine._load_chain_for_position = lambda p, d: chain_data

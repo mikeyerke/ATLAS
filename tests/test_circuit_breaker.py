@@ -126,7 +126,7 @@ class TestMaxPositionSizePct:
     def test_blocks_oversized_position(self):
         engine = make_engine(max_position_size_pct=0.10)  # limit = 100,000 INR
         engine._get_entry_prices = lambda legs, d: {
-            leg_key(leg.strike, leg.option_type.value, leg.expiry): 100.0 for leg in legs
+            leg_key(leg.strike, leg.option_type.value, leg.expiry): 2000.0 for leg in legs
         }
         engine._check_liquidity = lambda legs, d: True
         engine._calculate_entry_costs = lambda p: 0.0
@@ -136,8 +136,8 @@ class TestMaxPositionSizePct:
         skips = [s for s in engine.skipped_entries if s["reason"] == "max_position_size_pct"]
         assert skips, "expected max_position_size_pct skip"
         assert skips[0]["symbol"] == "NIFTY"
-        # 100 premium points * 100 lots * 65 units/lot = 650,000 INR.
-        assert skips[0]["detail"] == ("position_capital 650000.00 > limit 100000.00")
+        # 2,000 premium points * 65 units/lot = 130,000 INR.
+        assert skips[0]["detail"] == ("position_capital 130000.00 > limit 100000.00")
         assert engine.open_positions == []
 
     def test_allows_within_limit(self):
@@ -168,9 +168,9 @@ class TestMaxPositionSizePct:
         skips = [s for s in engine.skipped_entries if s["reason"] == "max_position_size_pct"]
         assert not skips
         assert len(engine.open_positions) == 1
-        # 100 premium points * 10 lots * 65 units/lot = 65,000 INR.
-        assert engine.open_positions[0].legs[0]["quantity"] == 10
-        assert engine._symbol_exposure("NIFTY") == 65_000.0
+        # 100 premium points * 65 units/lot = 6,500 INR.
+        assert engine.open_positions[0].legs[0]["quantity"] == 1
+        assert engine._symbol_exposure("NIFTY") == 6_500.0
 
 
 class TestMaxConcentrationPct:
@@ -180,9 +180,9 @@ class TestMaxConcentrationPct:
             max_position_size_pct=0.10,
             max_concentration_pct=0.10,
         )
-        # Existing and candidate positions are each 65,000 INR: both are
+        # Existing and candidate positions total 101,500 INR: the candidate is
         # individually compliant, but their combined exposure exceeds 100,000 INR.
-        engine.open_positions.append(make_position(net_debit=1000.0))
+        engine.open_positions.append(make_position(net_debit=95_000.0))
         engine._get_entry_prices = lambda legs, d: {
             leg_key(leg.strike, leg.option_type.value, leg.expiry): 100.0 for leg in legs
         }
@@ -194,7 +194,7 @@ class TestMaxConcentrationPct:
         skips = [s for s in engine.skipped_entries if s["reason"] == "max_concentration_pct"]
         assert skips, "expected max_concentration_pct skip"
         assert not any(s["reason"] == "max_position_size_pct" for s in engine.skipped_entries)
-        assert skips[0]["detail"] == "exposure 130000.00 > limit 100000.00"
+        assert skips[0]["detail"] == "exposure 101500.00 > limit 100000.00"
         assert len(engine.open_positions) == 1
 
     def test_allows_within_concentration_limit(self):
@@ -226,8 +226,8 @@ class TestMaxConcentrationPct:
         skips = [s for s in engine.skipped_entries if s["reason"] == "max_concentration_pct"]
         assert not skips
         assert len(engine.open_positions) == 2
-        # Existing 6,500 INR + candidate 65,000 INR = 71,500 INR.
-        assert engine._symbol_exposure("NIFTY") == 71_500.0
+        # Existing 100 INR + candidate 6,500 INR = 6,600 INR.
+        assert engine._symbol_exposure("NIFTY") == 6_600.0
 
 
 class TestMaxConcurrentPositions:

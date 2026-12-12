@@ -258,7 +258,13 @@ class BacktestBar:
 
 @dataclass
 class Position:
-    """Open position during backtest."""
+    """Open position during backtest.
+
+    ``entry_price`` values on individual legs remain option premium points,
+    but every aggregate position value below is an INR notional.  Keeping the
+    position-level values in one unit prevents exits and risk sizing from
+    comparing points with rupees.
+    """
 
     spec: StrategySpec
     entry_date: date
@@ -273,6 +279,7 @@ class Position:
     regime_tag: str
     leg_fill_status: str = "both"  # "both", "leg1_only", "leg2_only", "none"
     underlying_symbol: str = "NIFTY"
+    lot_size: int = 65
 
 
 @dataclass
@@ -545,15 +552,14 @@ class BacktestEngine:
         if not current_prices:
             return None
 
-        # Calculate current P&L using same sign convention as _close_position and net_debit:
-        # net_debit = sum(BUY: +price*qty) - sum(SELL: +price*qty)  (long - short)
-        # _close_position: exit_value = sum(BUY: +value) - sum(SELL: +value)  (long - short)
-        # So current_value should use net_debit convention: long - short
+        # Calculate current market value in the same INR unit as Position's
+        # aggregate values and use the same signed convention as
+        # ``net_debit``: long value minus short value.
         current_value = 0.0
         for leg in pos.legs:
             key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
             price = current_prices.get(key, 0)
-            leg_value = price * leg["quantity"]
+            leg_value = price * leg["quantity"] * pos.lot_size
             if leg["action"] == "BUY":
                 current_value += leg_value  # Long leg: positive (asset value)
             else:
@@ -738,11 +744,8 @@ class BacktestEngine:
         else:
             lots = 1
 
-        # Q-6: position size limit — capital deployed for this position must not
-        # exceed max_position_size_pct of current equity. net_debit is in premium
-        # points, so convert it to INR before comparing with capital.
-        lot_size = self.era_rule.lot_size if self.era_rule else get_era_rule(trade_date).lot_size
-        position_capital = abs(net_debit) * lots * lot_size
+        # Q-6: position size limit — position values are already INR notionals.
+        position_capital = abs(net_debit) * lots
         max_position_capital = self.capital * self.max_position_size_pct
         if position_capital > max_position_capital:
             self._record_skip(
@@ -816,6 +819,7 @@ class BacktestEngine:
             regime_tag=self._get_regime_tag(trade_date, regime_bars),
             leg_fill_status=leg_fill_status,
             underlying_symbol=underlying_symbol,
+            lot_size=self.era_rule.lot_size if self.era_rule else get_era_rule(trade_date).lot_size,
         )
 
         # Deduct costs from capital
@@ -849,13 +853,10 @@ class BacktestEngine:
 
         Positions do not store the underlying symbol directly, so every open
         position in a single-symbol backtest counts toward that symbol's
-        exposure. net_debit is in premium points and already includes the lot
-        count; multiply by the entry era's lot size to obtain rupee exposure.
+        exposure. ``net_debit`` is already an INR notional and includes the
+        lot count.
         """
-        return sum(
-            abs(pos.net_debit) * get_era_rule(pos.entry_date).lot_size
-            for pos in self.open_positions
-        )
+        return sum(abs(pos.net_debit) for pos in self.open_positions)
 
     def _evaluate_setup(self, trade_date: date, underlying_bars: list) -> bool:
         """Evaluate setup conditions from spec.setup string."""
@@ -963,22 +964,26 @@ class BacktestEngine:
         trade_date: date,
     ) -> tuple[float, float, float, float, float, date]:
         """Calculate net debit/credit, max profit/loss, stop, target, time exit."""
-        # Simplified calculation
+        lot_size = self.era_rule.lot_size if self.era_rule else get_era_rule(trade_date).lot_size
         net_debit = 0.0
         for leg in legs:
             key = leg_key(leg.strike, leg.option_type.value, leg.expiry)
             price = entry_prices.get(key, 0)
             if leg.action == "BUY":
-                net_debit += price * leg.quantity
+                net_debit += price * leg.quantity * lot_size
             else:
-                net_debit -= price * leg.quantity
+                net_debit -= price * leg.quantity * lot_size
 
         is_debit = net_debit > 0
         max_profit = (
-            abs(net_debit) if not is_debit else self._calculate_max_profit_debit(legs, entry_prices)
+            abs(net_debit)
+            if not is_debit
+            else self._calculate_max_profit_debit(legs, entry_prices, lot_size)
         )
         max_loss = (
-            abs(net_debit) if is_debit else self._calculate_max_loss_credit(legs, entry_prices)
+            abs(net_debit)
+            if is_debit
+            else self._calculate_max_loss_credit(legs, entry_prices, lot_size)
         )
 
         # Stop loss and target in net_debit convention (long - short, same as net_debit).
@@ -1002,42 +1007,50 @@ class BacktestEngine:
 
         return net_debit, max_profit, max_loss, stop_price, target_price, time_exit_date
 
-    def _calculate_max_profit_debit(self, legs: list[LegSpec], prices: dict) -> float:
-        """Max profit for debit spread = width - debit paid."""
-        # Simplified: assume width between strikes.
-        net_debit = 0.0
-        for leg in legs:
-            key = leg_key(leg.strike, leg.option_type.value, leg.expiry)
-            price = prices.get(key, 0)
-            if leg.action == "BUY":
-                net_debit += price * leg.quantity
-            else:
-                net_debit -= price * leg.quantity
+    def _calculate_max_profit_debit(
+        self, legs: list[LegSpec], prices: dict, lot_size: int | None = None
+    ) -> float:
+        """Return debit-spread max profit in INR for the supplied quantities."""
+        lot_size = lot_size or (self.era_rule.lot_size if self.era_rule else 65)
+        net_debit = sum(
+            (1 if leg.action == "BUY" else -1)
+            * float(prices.get(leg_key(leg.strike, leg.option_type.value, leg.expiry), 0))
+            * leg.quantity
+            * lot_size
+            for leg in legs
+        )
         strikes = sorted({leg.strike for leg in legs})
         if len(strikes) >= 2:
             width = strikes[-1] - strikes[0]
-            return width * self.era_rule.lot_size - net_debit  # type: ignore[union-attr]
-        return 0.0
+            spread_quantity = min(leg.quantity for leg in legs)
+            return max(0.0, width * lot_size * spread_quantity - net_debit)
+        # A single long leg has no finite capped payoff.  Use the debit as the
+        # target basis so its target is not immediately reachable at entry.
+        return abs(net_debit)
 
-    def _calculate_max_loss_credit(self, legs: list[LegSpec], prices: dict) -> float:
-        """Max loss for credit spread = width - credit received."""
-        net_debit = 0.0
-        for leg in legs:
-            key = leg_key(leg.strike, leg.option_type.value, leg.expiry)
-            price = prices.get(key, 0)
-            if leg.action == "BUY":
-                net_debit += price * leg.quantity
-            else:
-                net_debit -= price * leg.quantity
+    def _calculate_max_loss_credit(
+        self, legs: list[LegSpec], prices: dict, lot_size: int | None = None
+    ) -> float:
+        """Return credit-spread max loss in INR for the supplied quantities."""
+        lot_size = lot_size or (self.era_rule.lot_size if self.era_rule else 65)
+        net_debit = sum(
+            (1 if leg.action == "BUY" else -1)
+            * float(prices.get(leg_key(leg.strike, leg.option_type.value, leg.expiry), 0))
+            * leg.quantity
+            * lot_size
+            for leg in legs
+        )
         strikes = sorted({leg.strike for leg in legs})
         if len(strikes) >= 2:
             width = strikes[-1] - strikes[0]
-            return width * self.era_rule.lot_size - abs(net_debit)  # type: ignore[union-attr]
+            spread_quantity = min(leg.quantity for leg in legs)
+            return max(0.0, width * lot_size * spread_quantity - abs(net_debit))
         return 0.0
 
     def _calculate_entry_costs(self, pos: Position) -> float:
         """Calculate entry costs (brokerage, STT, etc.) for all legs."""
         total = 0.0
+        lot_size = pos.lot_size
         for leg in pos.legs:
             # One-leg-fill contingency: skip legs that never filled (quantity 0).
             if not leg.get("filled", True):
@@ -1046,13 +1059,13 @@ class BacktestEngine:
                 side=leg["action"],
                 quantity=leg["quantity"],
                 premium=leg["entry_price"],
-                lot_size=self.era_rule.lot_size,  # type: ignore[union-attr]
+                lot_size=lot_size,
                 config=self.cost_config,
             )
             # Add slippage
             slippage = calculate_slippage(
                 premium=leg["entry_price"],
-                lot_size=self.era_rule.lot_size,  # type: ignore[union-attr]
+                lot_size=lot_size,
                 quantity=leg["quantity"],
                 bps=self.cost_config.slippage_bps_per_side,
                 side=leg["action"],
@@ -1073,6 +1086,7 @@ class BacktestEngine:
         exit_value = 0.0
         exit_costs = 0.0
         exit_slippage = 0.0
+        lot_size = pos.lot_size
 
         # Intrabar stop slippage (Q-8): when stop_fill_price is nonzero, the
         # position exited via stop with intrabar slippage applied. Use the
@@ -1098,18 +1112,18 @@ class BacktestEngine:
                     side=exit_action,
                     quantity=leg["quantity"],
                     premium=price,
-                    lot_size=self.era_rule.lot_size,  # type: ignore[union-attr]
+                    lot_size=lot_size,
                     config=self.cost_config,
                 )
                 slippage = calculate_slippage(
                     premium=price,
-                    lot_size=self.era_rule.lot_size,  # type: ignore[union-attr]
+                    lot_size=lot_size,
                     quantity=leg["quantity"],
                     bps=self.cost_config.slippage_bps_per_side,
                     side=exit_action,
                 )
 
-                leg_value = price * leg["quantity"] * self.era_rule.lot_size  # type: ignore[union-attr]
+                leg_value = price * leg["quantity"] * pos.lot_size
                 if exit_action == "SELL":
                     exit_value += leg_value
                 else:
@@ -1119,10 +1133,10 @@ class BacktestEngine:
                 exit_slippage += slippage
         else:
             # Stop exit with intrabar slippage: stop_fill_price is the position-level
-            # signed premium at which the stop filled. Its sign is used only for
-            # cash-flow P&L below.
-            lot_size = self.era_rule.lot_size  # type: ignore[union-attr]
-            exit_value = stop_fill_price * lot_size
+            # signed INR notional at which the stop filled. Its sign is used only
+            # for cash-flow P&L below.
+            lot_size = pos.lot_size
+            exit_value = stop_fill_price
             # Cost statutory charges per leg using the real positive leg prices.
             # Slippage is already embedded in stop_fill_price and is not
             # double-counted separately.
@@ -1155,7 +1169,7 @@ class BacktestEngine:
                 # exit_slippage += 0.0
 
         # Net P&L
-        entry_value = pos.net_debit * self.era_rule.lot_size  # type: ignore[union-attr]
+        entry_value = pos.net_debit
         gross_pnl = exit_value - entry_value
         net_pnl = gross_pnl - exit_costs - exit_slippage
 
