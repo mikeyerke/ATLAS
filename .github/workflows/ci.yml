@@ -32,13 +32,16 @@ jobs:
 
       - name: Run tests with pytest
         run: |
-          pytest --cov=atlas --cov-report=term-missing --cov-report=xml
+          # Coverage gate: measured 51.62% on Mark-2 f6632dc -> gate 50% (2% safety margin, floored)
+          python -m pytest -q --cov=atlas --cov-report=term --cov-report=xml --cov-fail-under=50
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         if: always()
         with:
           files: ./coverage.xml
+          # fail_ci_if_error: false kept because tokenless fork PRs can fail upload spuriously.
+          # The hard gate is --cov-fail-under in the test step above.
           fail_ci_if_error: false
 
   lint:
