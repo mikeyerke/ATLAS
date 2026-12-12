@@ -1,7 +1,6 @@
 """Tests for atlas.backtest engine determinism and cost model.
 
 Uses the mock data adapter only (no live data, no daily_market_scan).
-No source changes to the engine.
 """
 
 from __future__ import annotations
@@ -160,11 +159,13 @@ class TestBacktestEngineDeterminism:
 
     def test_engine_uses_mock_adapter_no_live_data(self):
         spec = make_spec()
-        result = make_engine(spec, seed=42).run(date(2026, 1, 1), date(2026, 1, 5))
+        result = make_engine(spec, seed=42).run(date(2026, 1, 1), date(2026, 1, 31))
         # Mock adapter produces underlying bars; engine runs without live feeds.
         assert result is not None
         assert result.data_start == date(2026, 1, 1)
-        assert result.data_end == date(2026, 1, 5)
+        assert result.data_end == date(2026, 1, 31)
+        assert result.trades, "mock adapter should exercise the complete entry/exit path"
+        assert result.metrics["total_trades"] == len(result.trades)
 
 
 class TestBacktestEraBoundary:
@@ -207,9 +208,19 @@ class TestBacktestEraBoundary:
         (no cross-era leakage into regime tags)."""
         spec = make_spec()
         result = make_engine(spec, seed=42).run(date(2025, 12, 29), date(2026, 1, 5))
+        assert result.trades, "regime assertions must execute against a real trade"
         for trade in result.trades:
             era_name = get_era_rule(trade.entry_date).name
-            assert trade.regime_tag == f"era_{era_name}"
+            assert trade.regime_tag.startswith(f"era_{era_name}_")
+
+    def test_mock_adapter_entry_and_exit_data_are_consumed(self):
+        """The engine must create and close trades from adapter chain data."""
+        spec = make_spec()
+        result = make_engine(spec).run(date(2026, 1, 1), date(2026, 1, 31))
+
+        assert result.trades
+        assert all(trade.legs for trade in result.trades)
+        assert {trade.exit_reason for trade in result.trades} & {"target", "stop", "time"}
 
 
 class TestBacktestMockAdapterFeatures:
