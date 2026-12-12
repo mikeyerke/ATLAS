@@ -11,6 +11,7 @@ Layout (playbook §7):
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import warnings
 from contextlib import contextmanager
@@ -20,7 +21,11 @@ from typing import Any
 
 import pandas as pd
 
+from atlas.quant.keys import leg_key
+
 warnings.filterwarnings("ignore", category=FutureWarning)
+
+logger = logging.getLogger(__name__)
 
 
 class StorageManager:
@@ -641,6 +646,102 @@ class StorageManager:
                         result = result[result[col] == val]
 
         return result
+
+    def read_option_chain(self, underlying: str, trade_date: date, expiry: date) -> dict[str, dict]:
+        """Read option chain from partitioned parquet storage.
+
+        Args:
+            underlying: Underlying symbol (e.g., "NIFTY", "BANKNIFTY")
+            trade_date: Date of the snapshot (trade date)
+            expiry: Option expiry date
+
+        Returns:
+            Dict keyed by canonical leg_key (strike_int_CE/PE_expiry_iso) with
+            fields: strike, option_type, expiry, bid, ask, last, oi, volume,
+            iv, delta, gamma, theta, vega. Returns empty dict if no data found.
+        """
+        # Partition path: option_chains/date=YYYY-MM-DD/expiry=YYYY-MM-DD/
+        date_dir = self.option_chains_dir / f"date={trade_date.isoformat()}"
+        expiry_dir = date_dir / f"expiry={expiry.isoformat()}"
+
+        if not expiry_dir.exists():
+            return {}
+
+        # Read all strike parquet files
+        strike_files = list(expiry_dir.rglob("strike=*.parquet"))
+        if not strike_files:
+            return {}
+
+        dfs = []
+        for f in strike_files:
+            try:
+                df = pd.read_parquet(f)
+                dfs.append(df)
+            except Exception:
+                continue
+
+        if not dfs:
+            return {}
+
+        result_df = pd.concat(dfs, ignore_index=True)
+
+        # Filter by underlying if column exists
+        if "underlying" in result_df.columns and underlying:
+            # The collector stores underlying as "NSE:NIFTY50-INDEX" or "NSE:NIFTYBANK-INDEX"
+            # Map short names to the collector's format for exact matching
+            underlying_map = {
+                "NIFTY": "NSE:NIFTY50-INDEX",
+                "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+                "FINNIFTY": "NSE:NIFTYFIN-INDEX",
+            }
+            search_term = underlying_map.get(underlying.strip().upper(), underlying.strip().upper())
+            mask = result_df["underlying"] == search_term
+            result_df = result_df[mask]
+        elif "underlying" not in result_df.columns and underlying:
+            # Underlying filter requested but column missing — log once and return empty
+            logger.debug("Underlying column missing from option chain data; returning empty")
+            return {}
+
+        if result_df.empty:
+            return {}
+
+        # Validate required columns before processing
+        required_cols = {"strike", "option_type"}
+        if not required_cols.issubset(result_df.columns):
+            missing = required_cols - set(result_df.columns)
+            logger.warning("Skipping option chain data missing required columns: %s", missing)
+            return {}
+
+        # Take the latest snapshot per strike/option_type (by timestamp)
+        if "timestamp" in result_df.columns:
+            result_df = result_df.sort_values("timestamp").drop_duplicates(
+                subset=["strike", "option_type"], keep="last"
+            )
+
+        # Build canonical chain dict
+        chain: dict[str, dict] = {}
+        for _, row in result_df.iterrows():
+            strike = float(row["strike"])
+            option_type = str(row["option_type"])
+            key = leg_key(strike, option_type, expiry)
+
+            chain[key] = {
+                "strike": strike,
+                "option_type": option_type,
+                "expiry": expiry,
+                "bid": float(row.get("bid", 0.0)),
+                "ask": float(row.get("ask", 0.0)),
+                "last": float(row.get("ltp", 0.0)),
+                "oi": float(row.get("oi", 0.0)),
+                "volume": float(row.get("volume", 0.0)),
+                "iv": float(row.get("iv", 0.0)),
+                "delta": float(row.get("delta", 0.0)),
+                "gamma": float(row.get("gamma", 0.0)),
+                "theta": float(row.get("theta", 0.0)),
+                "vega": float(row.get("vega", 0.0)),
+            }
+
+        return chain
 
 
 # Convenience functions

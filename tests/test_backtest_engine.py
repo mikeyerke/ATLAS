@@ -368,11 +368,11 @@ class TestBacktestRegimeForwardOnly:
 
         assert pos.regime_tag == expected_tag
 
-    def test_load_option_chain_falls_back_when_storage_missing_read_option_chain(self, tmp_path):
-        """StorageManager.read_option_chain does not exist yet (issue #72).
+    def test_load_option_chain_falls_back_when_storage_empty(self, tmp_path):
+        """StorageManager.read_option_chain exists but returns empty for missing data (issue #72).
 
-        load_option_chain must not crash with AttributeError; it should fall
-        back to the mock chain and still return canonical keys.
+        load_option_chain must not crash; it should fall back to the mock chain
+        and still return canonical keys when no stored data exists.
         """
         from atlas.quant.storage import StorageManager
 
@@ -391,6 +391,73 @@ class TestBacktestRegimeForwardOnly:
         c = chain["24000_CE_2026-01-13"]
         assert c["bid"] > 0
         assert c["ask"] > c["bid"]
+
+    def test_load_option_chain_reads_from_storage_when_data_exists(self, tmp_path):
+        """StorageManager.read_option_chain returns stored data with canonical keys (issue #72).
+
+        When option chain data exists in partitioned parquet, the non-mock adapter
+        path should read it and return chains keyed by canonical leg_key format.
+        """
+        from datetime import datetime
+
+        import pandas as pd
+
+        from atlas.quant.storage import StorageManager
+
+        class _DummyCollector:
+            pass
+
+        storage = StorageManager(base_dir=str(tmp_path / "storage"))
+
+        # Write test option chain data in collector format
+        date_str = "2026-01-05"
+        expiry_str = "2026-01-13"
+        expiry_dir = storage.option_chains_dir / f"date={date_str}" / f"expiry={expiry_str}"
+        expiry_dir.mkdir(parents=True, exist_ok=True)
+
+        record = {
+            "timestamp": [int(datetime(2026, 1, 5, 10, 0).timestamp() * 1000)],
+            "timestamp_iso": ["2026-01-05T10:00:00+05:30"],
+            "underlying": ["NSE:NIFTY50-INDEX"],
+            "symbol": ["NSE:NIFTY26JAN24000CE"],
+            "expiry": [expiry_str],
+            "strike": [24000.0],
+            "option_type": ["CE"],
+            "bid": [150.0],
+            "ask": [152.0],
+            "bid_qty": [100],
+            "ask_qty": [100],
+            "ltp": [151.0],
+            "iv": [0.18],
+            "delta": [0.52],
+            "gamma": [0.01],
+            "theta": [-5.0],
+            "vega": [12.0],
+            "oi": [50000],
+            "volume": [10000],
+            "underlying_price": [24000.0],
+        }
+        df = pd.DataFrame(record)
+        strike_file = expiry_dir / "strike=24000.parquet"
+        df.to_parquet(strike_file, index=False)
+
+        adapter = BacktestDataAdapter(
+            storage=storage,
+            option_chain_collector=_DummyCollector(),
+            use_mock=False,
+        )
+        chain = adapter.load_option_chain("NIFTY", date(2026, 1, 13), date(2026, 1, 5))
+
+        # Should read from storage, not fall back to mock
+        assert len(chain) == 1
+        assert "24000_CE_2026-01-13" in chain
+        c = chain["24000_CE_2026-01-13"]
+        assert c["bid"] == 150.0
+        assert c["ask"] == 152.0
+        assert c["delta"] == 0.52
+        assert c["strike"] == 24000.0
+        assert c["option_type"] == "CE"
+        assert c["expiry"] == date(2026, 1, 13)
 
 
 class TestCanonicalKeyIntegration:
