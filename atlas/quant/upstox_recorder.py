@@ -431,12 +431,14 @@ class UpstoxFeed:
                 continue
             except websockets.exceptions.ConnectionClosed:
                 print("Connection closed, reconnecting...")
-                await self._reconnect()
+                # Let the disconnected path above reconnect and restore subscriptions.
+                self.ws = None
             except Exception as e:
                 self.stats["errors"] += 1  # type: ignore[operator]
                 print(f"Error in run loop: {e}")
                 await asyncio.sleep(1)
 
+        self.running = False
         flush_task.cancel()
         try:
             await flush_task
