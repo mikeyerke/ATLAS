@@ -31,6 +31,7 @@ from atlas.quant.strategy_spec import (
 
 ENTRY_DATE = date(2026, 1, 5)
 EXPIRY = date(2026, 1, 13)
+LOT_SIZE = 65
 
 
 def make_spec(debit: bool = True) -> StrategySpec:
@@ -84,7 +85,7 @@ def make_position(
     stop_price: float,
     exit_reason: str = "stop",
 ) -> Position:
-    """Build a single-leg position with the given net_debit and stop_price."""
+    """Build a position from point-level inputs converted to INR aggregates."""
     action = "BUY" if net_debit > 0 else "SELL"
     return Position(
         spec=make_spec(debit=(net_debit > 0)),
@@ -101,14 +102,15 @@ def make_position(
                 "filled": True,
             }
         ],
-        net_debit=net_debit,
-        max_profit=abs(net_debit),
-        max_loss=abs(net_debit),
-        stop_price=stop_price,
-        target_price=abs(net_debit) * 1.5,
+        net_debit=net_debit * LOT_SIZE,
+        max_profit=abs(net_debit) * LOT_SIZE,
+        max_loss=abs(net_debit) * LOT_SIZE,
+        stop_price=stop_price * LOT_SIZE,
+        target_price=abs(net_debit) * 1.5 * LOT_SIZE,
         time_exit_date=date(2026, 1, 11),
         regime_tag="era_2026_jan_onward",
         leg_fill_status="both",
+        lot_size=LOT_SIZE,
     )
 
 
@@ -146,8 +148,8 @@ class TestDebitStopLossFillsWorse:
         assert result is not None
         _reason, _time, _prices, stop_fill_price = result
         # Debit stop-loss: worse fill = LOWER than stop.
-        assert stop_fill_price == pytest.approx(50.0 * (1 - 10.0 / 10000.0))
-        assert 0.0 < stop_fill_price < 50.0
+        assert stop_fill_price == pytest.approx(50.0 * LOT_SIZE * (1 - 10.0 / 10000.0))
+        assert 0.0 < stop_fill_price < 50.0 * LOT_SIZE
 
     def test_debit_stop_slippage_matches_bps(self):
         engine = make_engine(intrabar_stop_slippage_bps=25.0)
@@ -155,7 +157,7 @@ class TestDebitStopLossFillsWorse:
         engine._load_chain_for_position = lambda p, d: chain_at(90.0)
         result = engine._check_exit(pos, ENTRY_DATE, "NIFTY")
         _reason, _time, _prices, stop_fill_price = result
-        assert stop_fill_price == pytest.approx(100.0 * (1 - 25.0 / 10000.0))  # 99.75
+        assert stop_fill_price == pytest.approx(100.0 * LOT_SIZE * (1 - 25.0 / 10000.0))
 
 
 class TestCreditStopPrice:
@@ -168,11 +170,11 @@ class TestCreditStopPrice:
                 ENTRY_DATE,
             )
         )
-        assert net_debit == -100.0
+        assert net_debit == -6500.0
         # In net_debit convention, credit stop_price is negative
-        assert stop_price == -150.0
+        assert stop_price == -9750.0
 
-        pos = make_position(net_debit=net_debit, stop_price=stop_price)
+        pos = make_position(net_debit=-100.0, stop_price=-150.0)
         # For credit: stop triggers when current_value <= stop_price (more negative)
         # current_value = long - short = -100 - mid (since short leg, negative contribution)
         # At mid=100: current_value = -100 - 100 = -200 (wait, this is a single leg test)
@@ -187,7 +189,7 @@ class TestCreditStopPrice:
         reason, _time, _prices, stop_fill_price = result
         assert reason == "stop"
         # stop_fill_price in net_debit convention is also negative
-        assert stop_fill_price == pytest.approx(-150.0 * (1 + 10.0 / 10000.0))
+        assert stop_fill_price == pytest.approx(-150.0 * LOT_SIZE * (1 + 10.0 / 10000.0))
 
 
 class TestCreditStopLossFillsWorse:
@@ -206,9 +208,9 @@ class TestCreditStopLossFillsWorse:
         assert result is not None
         _reason, _time, _prices, stop_fill_price = result
         # Credit stop-loss: higher buy-back is worse (more negative fill).
-        assert stop_fill_price == pytest.approx(-150.0 * (1 + 10.0 / 10000.0))
+        assert stop_fill_price == pytest.approx(-150.0 * LOT_SIZE * (1 + 10.0 / 10000.0))
         assert stop_fill_price < 0.0
-        assert abs(stop_fill_price) > 150.0
+        assert abs(stop_fill_price) > 150.0 * LOT_SIZE
 
     def test_credit_stop_slippage_matches_bps(self):
         engine = make_engine(intrabar_stop_slippage_bps=20.0)
@@ -216,7 +218,7 @@ class TestCreditStopLossFillsWorse:
         engine._load_chain_for_position = lambda p, d: chain_at(210.0)
         result = engine._check_exit(pos, ENTRY_DATE, "NIFTY")
         _reason, _time, _prices, stop_fill_price = result
-        assert stop_fill_price == pytest.approx(-200.0 * (1 + 20.0 / 10000.0))  # -200.40
+        assert stop_fill_price == pytest.approx(-200.0 * LOT_SIZE * (1 + 20.0 / 10000.0))
 
 
 class TestStopFillPriceRecordedOnClosedTrade:
@@ -227,9 +229,13 @@ class TestStopFillPriceRecordedOnClosedTrade:
         # Debit stop: fill at LOWER price (50 * 0.999 = 49.95)
         exit_prices = {leg_key(24100.0, "CE", EXPIRY): 40.0}
         closed = engine._close_position(
-            pos, "stop", datetime(2026, 1, 10, 15, 30), exit_prices, 50.0 * (1 - 10.0 / 10000.0)
+            pos,
+            "stop",
+            datetime(2026, 1, 10, 15, 30),
+            exit_prices,
+            50.0 * LOT_SIZE * (1 - 10.0 / 10000.0),
         )
-        assert closed.stop_fill_price == pytest.approx(49.95)
+        assert closed.stop_fill_price == pytest.approx(49.95 * LOT_SIZE)
 
     def test_negative_credit_stop_fill_is_not_bypassed(self):
         engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
@@ -242,13 +248,11 @@ class TestStopFillPriceRecordedOnClosedTrade:
             "stop",
             datetime(2026, 1, 10, 15, 30),
             exit_prices,
-            stop_fill_price,
+            stop_fill_price * LOT_SIZE,
         )
         lot_size = engine.era_rule.lot_size
-        assert closed.gross_pnl == pytest.approx(
-            stop_fill_price * lot_size - pos.net_debit * lot_size
-        )
-        assert closed.stop_fill_price == pytest.approx(stop_fill_price)
+        assert closed.gross_pnl == pytest.approx(stop_fill_price * lot_size - pos.net_debit)
+        assert closed.stop_fill_price == pytest.approx(stop_fill_price * LOT_SIZE)
 
     def test_credit_stop_end_to_end_records_loss(self):
         engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
@@ -262,13 +266,10 @@ class TestStopFillPriceRecordedOnClosedTrade:
         assert engine.open_positions == []
         assert len(engine.closed_trades) == 1
         closed = engine.closed_trades[0]
-        lot_size = engine.era_rule.lot_size
-        expected_stop_fill = -150.0 * (1 + 10.0 / 10000.0)
+        expected_stop_fill = -150.0 * LOT_SIZE * (1 + 10.0 / 10000.0)
         assert closed.exit_reason == "stop"
         assert closed.stop_fill_price == pytest.approx(expected_stop_fill)
-        assert closed.gross_pnl == pytest.approx(
-            expected_stop_fill * lot_size - pos.net_debit * lot_size
-        )
+        assert closed.gross_pnl == pytest.approx(expected_stop_fill - pos.net_debit)
         assert closed.gross_pnl < 0.0
         assert closed.net_pnl < 0.0
         assert engine.capital == pytest.approx(engine.initial_capital + closed.net_pnl)

@@ -109,11 +109,11 @@ def make_position(leg_fill_status: str = "both", lots: int = 1) -> Position:
     leg2_qty = 1 * lots if leg_fill_status == "both" else 0
     leg2_filled = leg_fill_status == "both"
 
-    # net_debit counts only filled legs (leg1_only -> leg1 premium only).
+    # Position aggregates are stored in INR; leg entry prices remain points.
     if leg_fill_status == "leg1_only":
-        net_debit = 100.0 * lots
+        net_debit = 100.0 * lots * LOT_SIZE
     else:
-        net_debit = (100.0 - 90.0) * lots
+        net_debit = (100.0 - 90.0) * lots * LOT_SIZE
 
     legs = [
         {
@@ -141,13 +141,14 @@ def make_position(leg_fill_status: str = "both", lots: int = 1) -> Position:
         entry_time=datetime(2026, 1, 5, 9, 15),
         legs=legs,
         net_debit=net_debit,
-        max_profit=10.0 * lots,
-        max_loss=10.0 * lots,
-        stop_price=5.0 * lots,
-        target_price=15.0 * lots,
+        max_profit=10.0 * lots * LOT_SIZE,
+        max_loss=10.0 * lots * LOT_SIZE,
+        stop_price=5.0 * lots * LOT_SIZE,
+        target_price=15.0 * lots * LOT_SIZE,
         time_exit_date=date(2026, 1, 11),
         regime_tag="era_2026_jan_onward_trend_up_vol_med",
         leg_fill_status=leg_fill_status,
+        lot_size=LOT_SIZE,
     )
 
 
@@ -310,7 +311,7 @@ class TestLeg1OnlyExit:
         )
         assert closed.total_costs > 0
         # net_pnl matches the filled-leg-only computation.
-        entry_value = pos.net_debit * lot
+        entry_value = pos.net_debit
         exit_value = 110.0 * 1 * lot
         gross = exit_value - entry_value
         expected_net = gross - closed.total_costs - closed.total_slippage
@@ -333,7 +334,7 @@ class TestLeg1OnlyExit:
         # Both legs contribute: leg1 SELL @110 (credit), leg2 BUY @95 (debit).
         lot = LOT_SIZE
         exit_value = 110.0 * 1 * lot - 95.0 * 1 * lot
-        entry_value = pos.net_debit * lot
+        entry_value = pos.net_debit
         assert closed.gross_pnl == pytest.approx(exit_value - entry_value)
         assert closed.total_slippage == pytest.approx(
             calculate_slippage(110.0, lot, 1, DEFAULT_COST_CONFIG.slippage_bps_per_side, "SELL")
@@ -356,7 +357,7 @@ class TestOneLegFillPnL:
         costs = calculate_trade_costs(exit_action, 1, 110.0, lot, engine.cost_config)
         slippage = calculate_slippage(110.0, lot, 1, bps, exit_action)
         exit_value = 110.0 * 1 * lot
-        entry_value = pos.net_debit * lot
+        entry_value = pos.net_debit
         gross = exit_value - entry_value
         expected_net = gross - costs["total"] - slippage
 
