@@ -512,6 +512,13 @@ class BacktestEngine:
                 if mid > 0:
                     current_prices[key] = mid
 
+        if any(
+            leg.get("filled", True)
+            and leg_key(leg["strike"], leg["option_type"], leg["expiry"]) not in current_prices
+            for leg in pos.legs
+        ):
+            return None
+
         if not current_prices:
             return None
 
@@ -1018,7 +1025,18 @@ class BacktestEngine:
                 if not leg.get("filled", True):
                     continue
                 key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
-                price = abs(float(exit_prices.get(key, 0.0)))
+                try:
+                    price = float(exit_prices[key])
+                except KeyError as exc:
+                    raise ValueError(
+                        f"Missing exit price for filled leg {key} on stop exit"
+                    ) from exc
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid exit price for filled leg {key} on stop exit"
+                    ) from exc
+                if not np.isfinite(price) or price <= 0:
+                    raise ValueError(f"Invalid exit price for filled leg {key} on stop exit")
                 exit_action = "SELL" if leg["action"] == "BUY" else "BUY"
                 costs = calculate_trade_costs(
                     side=exit_action,

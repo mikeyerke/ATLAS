@@ -256,30 +256,7 @@ class TestStopFillPriceRecordedOnClosedTrade:
         )
         assert closed.stop_fill_price == pytest.approx(stop_fill_price)
 
-    def test_credit_stop_end_to_end_records_loss(self):
-        engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
-        pos = make_position(net_debit=-100.0, stop_price=-150.0)
-        engine.open_positions = [pos]
-        # Chain mid=160: current_value = -160 <= -150 -> triggers stop
-        engine._load_chain_for_position = lambda p, d: chain_at(160.0)
-
-        engine._process_exits(ENTRY_DATE, "NIFTY")
-
-        assert engine.open_positions == []
-        assert len(engine.closed_trades) == 1
-        closed = engine.closed_trades[0]
-        lot_size = engine.era_rule.lot_size
-        expected_stop_fill = -150.0 * (1 + 10.0 / 10000.0)
-        assert closed.exit_reason == "stop"
-        assert closed.stop_fill_price == pytest.approx(expected_stop_fill)
-        assert closed.gross_pnl == pytest.approx(
-            expected_stop_fill * lot_size - pos.net_debit * lot_size
-        )
-        assert closed.gross_pnl < 0.0
-        assert closed.net_pnl < 0.0
-        assert engine.capital == pytest.approx(engine.initial_capital + closed.net_pnl)
-
-    def test_credit_stop_uses_positive_per_leg_statutory_costs(self):
+    def test_credit_stop_end_to_end_records_loss_and_leg_costs(self):
         engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
         pos = make_position(net_debit=-100.0, stop_price=-150.0)
         pos.legs = [
@@ -302,36 +279,84 @@ class TestStopFillPriceRecordedOnClosedTrade:
                 "filled": True,
             },
         ]
-        stop_fill_price = -150.0 * (1 + 10.0 / 10000.0)
+        engine.open_positions = [pos]
         exit_prices = {
-            leg_key(24100.0, "CE", EXPIRY): 160.0,
-            leg_key(24200.0, "CE", EXPIRY): 60.0,
+            leg_key(24100.0, "CE", EXPIRY): 200.0,
+            leg_key(24200.0, "CE", EXPIRY): 50.0,
+        }
+        engine._load_chain_for_position = lambda p, d: {
+            key: {"bid": price - 0.5, "ask": price + 0.5} for key, price in exit_prices.items()
         }
 
-        closed = engine._close_position(
-            pos,
-            "stop",
-            datetime(2026, 1, 10, 15, 30),
-            exit_prices,
-            stop_fill_price,
-        )
+        engine._process_exits(ENTRY_DATE, "NIFTY")
 
+        assert engine.open_positions == []
+        assert len(engine.closed_trades) == 1
+        closed = engine.closed_trades[0]
         lot_size = engine.era_rule.lot_size
-        positive_leg_costs = sum(
+        expected_stop_fill = -150.0 * (1 + 10.0 / 10000.0)
+        assert closed.exit_reason == "stop"
+        assert closed.stop_fill_price == pytest.approx(expected_stop_fill)
+        assert closed.gross_pnl == pytest.approx(
+            expected_stop_fill * lot_size - pos.net_debit * lot_size
+        )
+        expected_exit_costs = sum(
             calculate_trade_costs(
                 side="BUY" if leg["action"] == "SELL" else "SELL",
                 quantity=leg["quantity"],
-                premium=abs(exit_prices[leg_key(leg["strike"], leg["option_type"], leg["expiry"])]),
+                premium=exit_prices[leg_key(leg["strike"], leg["option_type"], leg["expiry"])],
                 lot_size=lot_size,
                 config=engine.cost_config,
             )["total"]
             for leg in pos.legs
         )
-        assert closed.total_costs == pytest.approx(positive_leg_costs)
-        assert closed.total_costs > 0.0
+        assert closed.total_costs == pytest.approx(expected_exit_costs)
+        assert closed.gross_pnl < 0.0
         assert closed.net_pnl == pytest.approx(
-            closed.gross_pnl - closed.total_costs - closed.total_slippage
+            closed.gross_pnl - expected_exit_costs - closed.total_slippage
         )
+        assert closed.net_pnl < 0.0
+        assert engine.capital == pytest.approx(engine.initial_capital + closed.net_pnl)
+
+    def test_credit_stop_does_not_trigger_with_missing_filled_leg_quote(self):
+        engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
+        pos = make_position(net_debit=-100.0, stop_price=-150.0)
+        pos.legs = [
+            {
+                "strike": 24100.0,
+                "option_type": "CE",
+                "action": "SELL",
+                "entry_price": 160.0,
+                "quantity": 1,
+                "expiry": EXPIRY,
+                "filled": True,
+            },
+            {
+                "strike": 24200.0,
+                "option_type": "CE",
+                "action": "BUY",
+                "entry_price": 60.0,
+                "quantity": 1,
+                "expiry": EXPIRY,
+                "filled": True,
+            },
+        ]
+        engine._load_chain_for_position = lambda p, d: {
+            leg_key(24100.0, "CE", EXPIRY): {
+                "bid": 199.5,
+                "ask": 200.5,
+            }
+        }
+
+        assert engine._check_exit(pos, ENTRY_DATE, "NIFTY") is None
+        with pytest.raises(ValueError, match="Missing exit price for filled leg"):
+            engine._close_position(
+                pos,
+                "stop",
+                datetime(2026, 1, 10, 15, 30),
+                {leg_key(24100.0, "CE", EXPIRY): 200.0},
+                -150.0 * (1 + 10.0 / 10000.0),
+            )
 
     def test_stop_fill_price_zero_when_slippage_off(self):
         engine = engine_with_era(make_engine(intrabar_stop_slippage_bps=0.0))
