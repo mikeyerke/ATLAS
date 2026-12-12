@@ -189,7 +189,10 @@ def calculate_trade_costs(
     config: CostConfig = DEFAULT_COST_CONFIG,
 ) -> dict[str, float]:
     """Calculate all costs for a trade (per lot, then multiply by quantity)."""
-    notional = premium * lot_size * quantity
+    # Premiums are positive magnitudes for statutory-charge calculations.
+    # Signed net-debit values are used only by P&L/cash-flow logic.
+    premium_magnitude = abs(premium)
+    notional = premium_magnitude * lot_size * quantity
 
     brokerage = config.brokerage_per_lot * quantity
     stt = notional * config.stt_rate if side == "SELL" else 0.0
@@ -506,19 +509,38 @@ class BacktestEngine:
         """
         # Load option chain data for this date
         chain_data = self._load_chain_for_position(pos, trade_date)
-        if not chain_data:
-            return None
 
         # Current prices for each leg
         current_prices = {}
-        for leg in pos.legs:
-            key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
-            leg_data = chain_data.get(key)
-            if leg_data:
-                # Use mid price for mark-to-market
-                mid = (leg_data.get("bid", 0) + leg_data.get("ask", 0)) / 2
-                if mid > 0:
-                    current_prices[key] = mid
+        if chain_data:
+            for leg in pos.legs:
+                key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
+                leg_data = chain_data.get(key)
+                if leg_data:
+                    # Use mid price for mark-to-market
+                    mid = (leg_data.get("bid", 0) + leg_data.get("ask", 0)) / 2
+                    if mid > 0:
+                        current_prices[key] = mid
+
+        has_all_filled_leg_prices = not any(
+            leg.get("filled", True)
+            and leg_key(leg["strike"], leg["option_type"], leg["expiry"]) not in current_prices
+            for leg in pos.legs
+        )
+        time_exit_due = (
+            trade_date >= pos.time_exit_date
+            or (trade_date - pos.entry_date).days >= self.spec.time_exit_max_days
+        )
+
+        if not has_all_filled_leg_prices:
+            if time_exit_due:
+                return (
+                    "time",
+                    datetime.combine(trade_date, datetime.min.time()),
+                    current_prices,
+                    0.0,
+                )
+            return None
 
         if not current_prices:
             return None
@@ -613,12 +635,7 @@ class BacktestEngine:
             )
 
         # Check time exit (DTE or max days)
-        if trade_date >= pos.time_exit_date:
-            return ("time", datetime.combine(trade_date, datetime.min.time()), current_prices, 0.0)
-
-        # Check max days held
-        days_held = (trade_date - pos.entry_date).days
-        if days_held >= self.spec.time_exit_max_days:
+        if time_exit_due:
             return ("time", datetime.combine(trade_date, datetime.min.time()), current_prices, 0.0)
 
         # Extension rule (simplified - would need proper parsing)
@@ -1102,27 +1119,34 @@ class BacktestEngine:
                 exit_slippage += slippage
         else:
             # Stop exit with intrabar slippage: stop_fill_price is the position-level
-            # premium (already scaled by lots) at which the stop filled.
-            # Convert to notional by multiplying with lot_size.
+            # signed premium at which the stop filled. Its sign is used only for
+            # cash-flow P&L below.
             lot_size = self.era_rule.lot_size  # type: ignore[union-attr]
             exit_value = stop_fill_price * lot_size
-            # For stop exits with intrabar slippage, exit costs/slippage are
-            # already embedded in the stop_fill_price (worse than stop price).
-            # We still charge normal statutory costs on the fill price.
+            # Cost statutory charges per leg using the real positive leg prices.
+            # Slippage is already embedded in stop_fill_price and is not
+            # double-counted separately.
             for leg in pos.legs:
                 if not leg.get("filled", True):
                     continue
+                key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
+                try:
+                    price = float(exit_prices[key])
+                except KeyError as exc:
+                    raise ValueError(
+                        f"Missing exit price for filled leg {key} on stop exit"
+                    ) from exc
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid exit price for filled leg {key} on stop exit"
+                    ) from exc
+                if not np.isfinite(price) or price <= 0:
+                    raise ValueError(f"Invalid exit price for filled leg {key} on stop exit")
                 exit_action = "SELL" if leg["action"] == "BUY" else "BUY"
-                # Use stop_fill_price / total_lots as approximate per-leg price for cost calc
-                total_qty = sum(leg_["quantity"] for leg_ in pos.legs if leg_.get("filled", True))
-                if total_qty > 0:
-                    approx_price = stop_fill_price / total_qty
-                else:
-                    approx_price = 0.0
                 costs = calculate_trade_costs(
                     side=exit_action,
                     quantity=leg["quantity"],
-                    premium=approx_price,
+                    premium=price,
                     lot_size=lot_size,
                     config=self.cost_config,
                 )
