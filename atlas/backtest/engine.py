@@ -269,6 +269,7 @@ class Position:
     time_exit_date: date
     regime_tag: str
     leg_fill_status: str = "both"  # "both", "leg1_only", "leg2_only", "none"
+    underlying_symbol: str = "NIFTY"
 
 
 @dataclass
@@ -356,6 +357,7 @@ class BacktestEngine:
         max_concentration_pct: float = 1.0,
         circuit_breaker_max_dd_pct: float | None = None,
         max_concurrent_positions: int = 10,
+        option_chain_loader: Callable[[str, date, date], dict[str, dict]] | None = None,
     ):
         self.spec = spec
         self.data_loader = data_loader
@@ -371,6 +373,13 @@ class BacktestEngine:
         self.max_concentration_pct = max_concentration_pct
         self.circuit_breaker_max_dd_pct = circuit_breaker_max_dd_pct
         self.max_concurrent_positions = max_concurrent_positions
+        # ``make_data_loader`` attaches these adapter capabilities to the
+        # callable while keeping the historical data_loader API intact.
+        self.option_chain_loader = option_chain_loader or getattr(
+            data_loader, "option_chain_loader", None
+        )
+        self.strike_selector = getattr(data_loader, "strike_selector", None)
+        self.atm_strike_selector = getattr(data_loader, "atm_strike_selector", None)
         np.random.seed(random_seed)
 
         # Runtime state
@@ -382,6 +391,7 @@ class BacktestEngine:
         self.equity_curve: list[tuple[date, float]] = [(start_date, initial_capital)]
         self.current_date: date | None = None
         self.era_rule: EraRule | None = None
+        self.current_underlying_symbol = "NIFTY"
 
         # Q-6 circuit-breaker state
         self.halted: bool = False
@@ -398,6 +408,7 @@ class BacktestEngine:
     ) -> BacktestResult:
         """Run backtest over date range."""
         self.current_date = start_date
+        self.current_underlying_symbol = underlying_symbol
 
         # Load underlying data for setup evaluation
         underlying_bars = self.data_loader(
@@ -619,9 +630,18 @@ class BacktestEngine:
 
     def _load_chain_for_position(self, pos: Position, trade_date: date) -> dict:
         """Load option chain data for position's legs on trade_date."""
-        # This would load from parquet partitions in production
-        # For now, return empty - needs data layer integration
-        return {}
+        if self.option_chain_loader is None or not pos.legs:
+            return {}
+
+        expiries = {
+            leg["expiry"] if isinstance(leg["expiry"], date) else date.fromisoformat(leg["expiry"])
+            for leg in pos.legs
+            if leg.get("filled", True) and leg.get("quantity", 0) > 0
+        }
+        chain: dict[str, dict] = {}
+        for expiry in expiries:
+            chain.update(self.option_chain_loader(pos.underlying_symbol, expiry, trade_date) or {})
+        return chain
 
     def _process_entries(
         self, trade_date: date, underlying_symbol: str, underlying_bars: list
@@ -778,6 +798,7 @@ class BacktestEngine:
             time_exit_date=time_exit_date,
             regime_tag=self._get_regime_tag(trade_date, regime_bars),
             leg_fill_status=leg_fill_status,
+            underlying_symbol=underlying_symbol,
         )
 
         # Deduct costs from capital
@@ -827,18 +848,95 @@ class BacktestEngine:
 
     def _select_legs(self, trade_date: date, underlying_symbol: str) -> list[LegSpec]:
         """Select strikes/expiries per leg selection rules."""
-        # TODO: Implement delta-based strike selection, expiry selection
-        # For now, return spec legs as-is
-        return self.spec.legs
+        selected_legs = []
+        for leg in self.spec.legs:
+            if leg.expiry <= trade_date:
+                continue
+
+            strike = leg.strike
+            if strike <= 0 and leg.target_delta is not None and self.strike_selector:
+                strikes = self.strike_selector(
+                    underlying_symbol,
+                    leg.expiry,
+                    leg.target_delta,
+                    leg.option_type.value,
+                    trade_date,
+                )
+                if strikes:
+                    strike = strikes[0]
+            elif strike <= 0 and self.atm_strike_selector:
+                strike = self.atm_strike_selector(underlying_symbol, trade_date)
+
+            if strike <= 0:
+                continue
+
+            selected_legs.append(
+                LegSpec(
+                    option_type=leg.option_type,
+                    strike=strike,
+                    expiry=leg.expiry,
+                    action=leg.action,
+                    quantity=leg.quantity,
+                    target_delta=leg.target_delta,
+                    selection_rule=leg.selection_rule,
+                )
+            )
+        return selected_legs
 
     def _get_entry_prices(self, legs: list[LegSpec], trade_date: date) -> dict:
         """Get entry prices for legs at next session open."""
-        # TODO: Load from option chain snapshots
-        return {}
+        if self.option_chain_loader is None or not legs:
+            return {}
+
+        expiries = {leg.expiry for leg in legs}
+        chain: dict[str, dict] = {}
+        for expiry in expiries:
+            chain.update(
+                self.option_chain_loader(self.current_underlying_symbol, expiry, trade_date) or {}
+            )
+
+        prices: dict[str, Any] = {"entry_time": datetime.combine(trade_date, datetime.min.time())}
+        for leg in legs:
+            key = leg_key(leg.strike, leg.option_type.value, leg.expiry)
+            quote = chain.get(key)
+            if not quote:
+                return {}
+
+            # Historical snapshots may include an open; mock snapshots expose
+            # bid/ask only, so use their mid as the deterministic fallback.
+            price = quote.get("open") if self.spec.entry_price_type == "open" else None
+            if not price or price <= 0:
+                price = (quote.get("bid", 0) + quote.get("ask", 0)) / 2
+            if price <= 0:
+                return {}
+            prices[key] = price
+        return prices
 
     def _check_liquidity(self, legs: list[LegSpec], trade_date: date) -> bool:
         """Check OI, volume, spread filters."""
-        # TODO: Load from chain data
+        if not legs or self.option_chain_loader is None:
+            return True
+
+        expiries = {leg.expiry for leg in legs}
+        chain: dict[str, dict] = {}
+        for expiry in expiries:
+            chain.update(
+                self.option_chain_loader(self.current_underlying_symbol, expiry, trade_date) or {}
+            )
+
+        for leg in legs:
+            quote = chain.get(leg_key(leg.strike, leg.option_type.value, leg.expiry))
+            if not quote:
+                return False
+            if quote.get("oi", 0) < self.spec.min_oi_per_leg:
+                return False
+            if quote.get("volume", 0) < self.spec.min_volume_per_leg:
+                return False
+            bid, ask = quote.get("bid", 0), quote.get("ask", 0)
+            if bid > 0 and ask > 0:
+                spread_bps = (ask - bid) / ((bid + ask) / 2) * 10000
+                if spread_bps > self.spec.max_spread_bps:
+                    return False
         return True
 
     def _calculate_position_params(

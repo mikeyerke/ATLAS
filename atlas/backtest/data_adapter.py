@@ -387,6 +387,11 @@ def make_data_loader(adapter: BacktestDataAdapter) -> Callable:
     def loader(symbol: str, timeframe: str, start: date, end: date) -> list[BacktestBar]:
         return adapter.load_underlying_bars(symbol, timeframe, start, end)
 
+    # Keep the existing callable data-loader contract, while exposing the
+    # option-chain and strike-selection capabilities required by BacktestEngine.
+    loader.option_chain_loader = adapter.load_option_chain  # type: ignore[attr-defined]
+    loader.strike_selector = adapter.get_strikes_for_delta  # type: ignore[attr-defined]
+    loader.atm_strike_selector = adapter.get_atm_strike  # type: ignore[attr-defined]
     return loader
 
 
