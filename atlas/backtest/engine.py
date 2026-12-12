@@ -498,25 +498,37 @@ class BacktestEngine:
         """
         # Load option chain data for this date
         chain_data = self._load_chain_for_position(pos, trade_date)
-        if not chain_data:
-            return None
 
         # Current prices for each leg
         current_prices = {}
-        for leg in pos.legs:
-            key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
-            leg_data = chain_data.get(key)
-            if leg_data:
-                # Use mid price for mark-to-market
-                mid = (leg_data.get("bid", 0) + leg_data.get("ask", 0)) / 2
-                if mid > 0:
-                    current_prices[key] = mid
+        if chain_data:
+            for leg in pos.legs:
+                key = leg_key(leg["strike"], leg["option_type"], leg["expiry"])
+                leg_data = chain_data.get(key)
+                if leg_data:
+                    # Use mid price for mark-to-market
+                    mid = (leg_data.get("bid", 0) + leg_data.get("ask", 0)) / 2
+                    if mid > 0:
+                        current_prices[key] = mid
 
-        if any(
+        has_all_filled_leg_prices = not any(
             leg.get("filled", True)
             and leg_key(leg["strike"], leg["option_type"], leg["expiry"]) not in current_prices
             for leg in pos.legs
-        ):
+        )
+        time_exit_due = (
+            trade_date >= pos.time_exit_date
+            or (trade_date - pos.entry_date).days >= self.spec.time_exit_max_days
+        )
+
+        if not has_all_filled_leg_prices:
+            if time_exit_due:
+                return (
+                    "time",
+                    datetime.combine(trade_date, datetime.min.time()),
+                    current_prices,
+                    0.0,
+                )
             return None
 
         if not current_prices:
@@ -612,12 +624,7 @@ class BacktestEngine:
             )
 
         # Check time exit (DTE or max days)
-        if trade_date >= pos.time_exit_date:
-            return ("time", datetime.combine(trade_date, datetime.min.time()), current_prices, 0.0)
-
-        # Check max days held
-        days_held = (trade_date - pos.entry_date).days
-        if days_held >= self.spec.time_exit_max_days:
+        if time_exit_due:
             return ("time", datetime.combine(trade_date, datetime.min.time()), current_prices, 0.0)
 
         # Extension rule (simplified - would need proper parsing)

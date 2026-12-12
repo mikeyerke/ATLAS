@@ -341,7 +341,8 @@ class TestCircuitBreaker:
         assert engine.halted is True
         # After halt, no further positions accumulate: exactly one position
         # entered on the breach day (halt applies to subsequent entries).
-        assert len(engine.open_positions) == 1
+        # It may be closed by its time exit before the backtest ends.
+        assert len(engine.open_positions) + len(engine.closed_trades) == 1
 
     def test_halted_engine_still_records_halt_info(self):
         engine = make_engine(circuit_breaker_max_dd_pct=0.10)

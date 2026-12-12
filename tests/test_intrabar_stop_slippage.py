@@ -358,6 +358,41 @@ class TestStopFillPriceRecordedOnClosedTrade:
                 -150.0 * (1 + 10.0 / 10000.0),
             )
 
+    def test_credit_time_exit_closes_when_a_filled_leg_quote_is_missing(self):
+        engine = engine_with_era(make_engine(debit=False, intrabar_stop_slippage_bps=10.0))
+        pos = make_position(net_debit=-100.0, stop_price=-150.0)
+        pos.time_exit_date = ENTRY_DATE
+        pos.legs = [
+            {
+                "strike": 24100.0,
+                "option_type": "CE",
+                "action": "SELL",
+                "entry_price": 160.0,
+                "quantity": 1,
+                "expiry": EXPIRY,
+                "filled": True,
+            },
+            {
+                "strike": 24200.0,
+                "option_type": "CE",
+                "action": "BUY",
+                "entry_price": 60.0,
+                "quantity": 1,
+                "expiry": EXPIRY,
+                "filled": True,
+            },
+        ]
+        engine.open_positions = [pos]
+        engine._load_chain_for_position = lambda p, d: {
+            leg_key(24100.0, "CE", EXPIRY): {"bid": 199.5, "ask": 200.5}
+        }
+
+        engine._process_exits(ENTRY_DATE, "NIFTY")
+
+        assert engine.open_positions == []
+        assert len(engine.closed_trades) == 1
+        assert engine.closed_trades[0].exit_reason == "time"
+
     def test_stop_fill_price_zero_when_slippage_off(self):
         engine = engine_with_era(make_engine(intrabar_stop_slippage_bps=0.0))
         pos = make_position(net_debit=100.0, stop_price=50.0)
