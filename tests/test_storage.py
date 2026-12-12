@@ -6,6 +6,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
+from atlas.quant.keys import leg_key
 from atlas.quant.storage import StorageManager
 
 
@@ -192,3 +193,71 @@ class TestStorageManagerOptionChain:
         ce = chain["24000_CE_2026-01-13"]
         assert ce["bid"] == 150.0  # Late value
         assert ce["delta"] == 0.52  # Late value
+
+
+class TestKeyConsistency:
+    """Regression test: storage read keys must match canonical leg_key (issue #181)."""
+
+    def test_storage_read_keys_match_leg_key(self, tmp_path):
+        """Keys returned by StorageManager.read_option_chain must equal leg_key(...) for same inputs."""
+        storage = StorageManager(base_dir=str(tmp_path))
+
+        date_str = "2026-01-05"
+        expiry_str = "2026-01-13"
+        expiry_dir = storage.option_chains_dir / f"date={date_str}" / f"expiry={expiry_str}"
+        expiry_dir.mkdir(parents=True, exist_ok=True)
+
+        # Write test data with multiple strikes and option types
+        record = {
+            "timestamp": [
+                int(datetime(2026, 1, 5, 10, 0).timestamp() * 1000),
+                int(datetime(2026, 1, 5, 10, 0).timestamp() * 1000),
+                int(datetime(2026, 1, 5, 10, 0).timestamp() * 1000),
+                int(datetime(2026, 1, 5, 10, 0).timestamp() * 1000),
+            ],
+            "timestamp_iso": ["2026-01-05T10:00:00+05:30"] * 4,
+            "underlying": ["NSE:NIFTY50-INDEX"] * 4,
+            "symbol": [
+                "NSE:NIFTY26JAN24000CE",
+                "NSE:NIFTY26JAN24000PE",
+                "NSE:NIFTY26JAN24100CE",
+                "NSE:NIFTY26JAN24100PE",
+            ],
+            "expiry": [expiry_str] * 4,
+            "strike": [24000.0, 24000.0, 24100.0, 24100.0],
+            "option_type": ["CE", "PE", "CE", "PE"],
+            "bid": [150.0, 80.0, 120.0, 90.0],
+            "ask": [152.0, 82.0, 122.0, 92.0],
+            "ltp": [151.0, 81.0, 121.0, 91.0],
+            "iv": [0.18, 0.18, 0.19, 0.19],
+            "delta": [0.52, -0.48, 0.45, -0.42],
+            "gamma": [0.01, 0.01, 0.01, 0.01],
+            "theta": [-5.0, -5.0, -4.5, -4.5],
+            "vega": [12.0, 12.0, 11.5, 11.5],
+            "oi": [50000, 50000, 45000, 45000],
+            "volume": [10000, 10000, 9000, 9000],
+            "underlying_price": [24000.0] * 4,
+        }
+        df = pd.DataFrame(record)
+        strike_file = expiry_dir / "strike=24000.parquet"
+        df.to_parquet(strike_file, index=False)
+
+        chain = storage.read_option_chain("NIFTY", date(2026, 1, 5), date(2026, 1, 13))
+
+        assert len(chain) == 4
+
+        # Every key in the returned chain must match the canonical leg_key builder
+        for strike in (24000.0, 24100.0):
+            for opt_type in ("CE", "PE"):
+                expected_key = leg_key(strike, opt_type, date(2026, 1, 13))
+                assert expected_key in chain, f"Missing canonical key: {expected_key}"
+                assert chain[expected_key]["strike"] == strike
+                assert chain[expected_key]["option_type"] == opt_type
+                assert chain[expected_key]["expiry"] == date(2026, 1, 13)
+
+    def test_leg_key_identity_across_modules(self):
+        """leg_key is the exact same function object when imported from engine and keys."""
+        from atlas.backtest.engine import leg_key as leg_key_engine
+        from atlas.quant.keys import leg_key as leg_key_keys
+
+        assert leg_key_engine is leg_key_keys, "leg_key must be a single shared function"

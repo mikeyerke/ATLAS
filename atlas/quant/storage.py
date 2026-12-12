@@ -11,6 +11,7 @@ Layout (playbook §7):
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import warnings
 from contextlib import contextmanager
@@ -20,18 +21,11 @@ from typing import Any
 
 import pandas as pd
 
-
-def _leg_key(strike: float, option_type: str, expiry: date) -> str:
-    """Build a canonical key for option chain lookups (local copy to avoid circular import).
-
-    Format: "{strike_int}_{option_type}_{expiry_iso}"
-    Example: "24100_CE_2026-01-13"
-    """
-    strike_int = int(round(strike))
-    return f"{strike_int}_{option_type}_{expiry.isoformat()}"
-
+from atlas.quant.keys import leg_key
 
 warnings.filterwarnings("ignore", category=FutureWarning)
+
+logger = logging.getLogger(__name__)
 
 
 class StorageManager:
@@ -694,17 +688,28 @@ class StorageManager:
         # Filter by underlying if column exists
         if "underlying" in result_df.columns and underlying:
             # The collector stores underlying as "NSE:NIFTY50-INDEX" or "NSE:NIFTYBANK-INDEX"
-            # Map short names to the collector's format for precise filtering
+            # Map short names to the collector's format for exact matching
             underlying_map = {
-                "NIFTY": "NIFTY50",
-                "BANKNIFTY": "NIFTYBANK",
-                "FINNIFTY": "NIFTYFIN",
+                "NIFTY": "NSE:NIFTY50-INDEX",
+                "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+                "FINNIFTY": "NSE:NIFTYFIN-INDEX",
             }
-            search_term = underlying_map.get(underlying, underlying)
-            mask = result_df["underlying"].str.contains(search_term, case=False, na=False)
+            search_term = underlying_map.get(underlying.strip().upper(), underlying.strip().upper())
+            mask = result_df["underlying"] == search_term
             result_df = result_df[mask]
+        elif "underlying" not in result_df.columns and underlying:
+            # Underlying filter requested but column missing — log once and return empty
+            logger.debug("Underlying column missing from option chain data; returning empty")
+            return {}
 
         if result_df.empty:
+            return {}
+
+        # Validate required columns before processing
+        required_cols = {"strike", "option_type"}
+        if not required_cols.issubset(result_df.columns):
+            missing = required_cols - set(result_df.columns)
+            logger.warning("Skipping option chain data missing required columns: %s", missing)
             return {}
 
         # Take the latest snapshot per strike/option_type (by timestamp)
@@ -718,7 +723,7 @@ class StorageManager:
         for _, row in result_df.iterrows():
             strike = float(row["strike"])
             option_type = str(row["option_type"])
-            key = _leg_key(strike, option_type, expiry)
+            key = leg_key(strike, option_type, expiry)
 
             chain[key] = {
                 "strike": strike,
